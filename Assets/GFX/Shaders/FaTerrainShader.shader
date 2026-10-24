@@ -533,6 +533,18 @@
                 return blendWeights;
             }
 
+            // Terrain400: the macrotexture's opacity scaled down by the share of layers it leaves uncovered
+            float3 blendMacrotexture (float2 position, uniform float macrotextureblend, float3 albedo, float uncovered) {
+                float4 macrotexture = tex2D(LowerAlbedoSampler, position.xy * LowerAlbedoTile.xx);
+                float opacity = macrotexture.a * (1 - uncovered);
+                if (macrotextureblend == 1) {
+                    albedo = lerp(albedo, macrotexture.rgb, opacity);
+                } else if (macrotextureblend == 2) {
+                    albedo = lerp(albedo, 2 * macrotexture.rgb * albedo, opacity);
+                }
+                return albedo;
+            }
+
             float3 blendMacrotexture (float2 position, uniform float macrotextureblend, float3 albedo) {
                 if (macrotextureblend == 1) {
                     float4 macrotexture = tex2D(LowerAlbedoSampler, position.xy * LowerAlbedoTile.xx);
@@ -1088,7 +1100,11 @@
             // (1 - their sum), and a sum above 1 is scaled back to 1.
             // SpecularColor.r is the height transition: 0 cuts hard, larger values blend softer.
             // No stratum is sampled rotated. Each stratum carries its height in the alpha of both
-            // its albedo and its normal map; the atlas in the upper slot only supplies the roughness.
+            // its albedo and its normal map. The atlas in the upper slot supplies the roughness, and in the
+            // channel that used to hold the height how far the macrotexture leaves the layer uncovered: 0
+            // covers it as usual, 1 keeps the macrotexture off it entirely. The share is taken after the
+            // height blend, so on a stratum of pebbles with 1 the macrotexture recedes exactly where a
+            // pebble wins and stays on the ground between them.
             // The lower layer has a fixed height of 0.5: its albedo alpha stays the macrotexture's opacity.
             // In the T variants Stratum2 and Stratum3 use triplanar mapping (selectTriplanarProjections).
 
@@ -1106,11 +1122,11 @@
                 return StratumNormalSampler(layer, position * scale);
             }
 
-            // Roughness of a layer from the height and roughness atlas. The game reads it from the
-            // top mip because ps_2_a has no room for gradients; the editor can afford atlas2D.
-            float terrain400Roughness(float2 uv, uniform float2 offset, uniform bool firstBatch) {
+            // Roughness (x) and macrotexture uncovering (y) of a layer from the atlas. The game reads it
+            // from the top mip because ps_2_a has no room for gradients; the editor can afford atlas2D.
+            float2 terrain400Atlas(float2 uv, uniform float2 offset, uniform bool firstBatch) {
                 float4 atlas = atlas2D(uv, offset);
-                return firstBatch ? atlas.x : atlas.z;
+                return firstBatch ? atlas.xy : atlas.zw;
             }
 
             // Turns the masks into the weights of the lower layer and the seven strata
@@ -1210,15 +1226,16 @@
                 albedo.rgb = lowerAlbedo.rgb * weightsA.x + stratum0Albedo.rgb * weightsA.y + stratum1Albedo.rgb * weightsA.z + stratum2Albedo.rgb * weightsA.w
                            + stratum3Albedo.rgb * weightsB.x + stratum4Albedo.rgb * weightsB.y + stratum5Albedo.rgb * weightsB.z + stratum6Albedo.rgb * weightsB.w;
                 // the roughness of the triplanar strata is read from above, like their atlas layout
-                albedo.a = weightsA.x * terrain400Roughness(position.xy * LowerAlbedoTile.xx,    float2(0.0, 0.0), true)
-                         + weightsA.y * terrain400Roughness(position.xy * inV.nearScales.xx,     float2(0.5, 0.0), true)
-                         + weightsA.z * terrain400Roughness(position.xy * inV.nearScales.yy,     float2(0.0, 0.5), true)
-                         + weightsA.w * terrain400Roughness(position.xy * inV.nearScales.zz,     float2(0.5, 0.5), true)
-                         + weightsB.x * terrain400Roughness(position.xy * inV.nearScales.ww,     float2(0.0, 0.0), false)
-                         + weightsB.y * terrain400Roughness(position.xy * Stratum4AlbedoTile.xx, float2(0.5, 0.0), false)
-                         + weightsB.z * terrain400Roughness(position.xy * Stratum5AlbedoTile.xx, float2(0.0, 0.5), false)
-                         + weightsB.w * terrain400Roughness(position.xy * Stratum6AlbedoTile.xx, float2(0.5, 0.5), false);
-                albedo.rgb = blendMacrotexture(position.xy, macrotextureblend, albedo.rgb);
+                float2 atlas = weightsA.x * terrain400Atlas(position.xy * LowerAlbedoTile.xx,    float2(0.0, 0.0), true)
+                             + weightsA.y * terrain400Atlas(position.xy * inV.nearScales.xx,     float2(0.5, 0.0), true)
+                             + weightsA.z * terrain400Atlas(position.xy * inV.nearScales.yy,     float2(0.0, 0.5), true)
+                             + weightsA.w * terrain400Atlas(position.xy * inV.nearScales.zz,     float2(0.5, 0.5), true)
+                             + weightsB.x * terrain400Atlas(position.xy * inV.nearScales.ww,     float2(0.0, 0.0), false)
+                             + weightsB.y * terrain400Atlas(position.xy * Stratum4AlbedoTile.xx, float2(0.5, 0.0), false)
+                             + weightsB.z * terrain400Atlas(position.xy * Stratum5AlbedoTile.xx, float2(0.0, 0.5), false)
+                             + weightsB.w * terrain400Atlas(position.xy * Stratum6AlbedoTile.xx, float2(0.5, 0.5), false);
+                albedo.a = atlas.x;
+                albedo.rgb = blendMacrotexture(position.xy, macrotextureblend, albedo.rgb, atlas.y);
 
                 // We need to add 0.01 as the reflection disappears at 0
                 float roughness = saturate(albedo.a * mask1.w * 2 + 0.01);
