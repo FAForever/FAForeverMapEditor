@@ -447,6 +447,12 @@ namespace EditMap
 				Stratum_Albedo_Input2.gameObject.SetActive(true);
 				Stratum_Normal_Input.SetTitle("Secondary Blending Scale");
 			}
+
+			// Terrain400 samples the normal map at the albedo scale and reads the height from their alpha
+			if (Shader.GetGlobalInt("_ShaderID") >= 400 && Selected > 0 && Selected < 8)
+			{
+				Stratum_Normal_Input.gameObject.SetActive(false);
+			}
 			
 			LoadingStratum = false;
 		}

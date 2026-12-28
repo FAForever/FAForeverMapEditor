@@ -84,7 +84,7 @@
 
             CGPROGRAM
 			#pragma surface surf SimpleLambert vertex:TerrainVS exclude_path:forward nometa
-			#pragma multi_compile _ TTerrain TTerrainXP TTerrainXPExt Terrain000 Terrain050 Terrain100 Terrain150 Terrain101 Terrain151 Terrain102 Terrain152 Terrain100B Terrain150B Terrain101B Terrain151B Terrain102B Terrain152B Terrain200 Terrain250 Terrain201 Terrain251 Terrain202 Terrain252 Terrain200B Terrain250B Terrain201B Terrain251B Terrain202B Terrain252B
+			#pragma multi_compile _ TTerrain TTerrainXP TTerrainXPExt Terrain000 Terrain050 Terrain100 Terrain150 Terrain101 Terrain151 Terrain102 Terrain152 Terrain100B Terrain150B Terrain101B Terrain151B Terrain102B Terrain152B Terrain200 Terrain250 Terrain201 Terrain251 Terrain202 Terrain252 Terrain200B Terrain250B Terrain201B Terrain251B Terrain202B Terrain252B Terrain400 Terrain401 Terrain402 Terrain400T Terrain401T Terrain402T
 			#pragma target 3.5
 			#include "Assets/GFX/Shaders/SimpleLambert.cginc"
 
@@ -531,6 +531,18 @@
                 float2 blendWeights = pow(abs(terrainNormal), 3);
                 blendWeights = blendWeights / (blendWeights.x + blendWeights.y);
                 return blendWeights;
+            }
+
+            // Terrain400: the macrotexture's opacity scaled down by the share of layers it leaves uncovered
+            float3 blendMacrotexture (float2 position, uniform float macrotextureblend, float3 albedo, float uncovered) {
+                float4 macrotexture = tex2D(LowerAlbedoSampler, position.xy * LowerAlbedoTile.xx);
+                float opacity = macrotexture.a * (1 - uncovered);
+                if (macrotextureblend == 1) {
+                    albedo = lerp(albedo, macrotexture.rgb, opacity);
+                } else if (macrotextureblend == 2) {
+                    albedo = lerp(albedo, 2 * macrotexture.rgb * albedo, opacity);
+                }
+                return albedo;
             }
 
             float3 blendMacrotexture (float2 position, uniform float macrotextureblend, float3 albedo) {
@@ -1023,6 +1035,207 @@
                 if(_HideStratum6 == 0)
                 albedo = splatLerp(albedo, stratum6Albedo, stratum6Height, mask1.z, SpecularColor.r);
                 albedo.rgb = blendMacrotexture(position.xy, macrotextureblend, albedo.rgb);
+
+                // We need to add 0.01 as the reflection disappears at 0
+                float roughness = saturate(albedo.a * mask1.w * 2 + 0.01);
+
+                return float4(albedo.rgb, roughness);
+            }
+
+            // Triplanar mapping, used by the T variants of Terrain400 for Stratum2 and Stratum3. Flat
+            // ground samples them from above, steep ground from the sides like Terrain200B. Unlike the
+            // biplanar shaders, these two strata can therefore hold any texture, not only cliffs.
+            // Like the biplanar shaders, they need the map-wide normal map in Stratum7.
+
+            // Of the three projections (YZ, XZ and top-down) only the two with the largest normal
+            // components are sampled, as in biplanar mapping by Inigo Quilez. Weights start at a
+            // normal component of 1/sqrt(3): a projection can only be swapped out while its component
+            // is below that, so it always has a weight of zero when it is swapped and switching never
+            // shows a seam. Ground up to 35° is therefore sampled from above only, ground from 55°
+            // from the sides only.
+            struct TriplanarSelection {
+                // xy: first projection, the stronger of the two side projections
+                // zw: the weaker side projection, used as second projection where the terrain is steep
+                float4 sideUV;
+                float2 weights;
+                // 1 where the second projection is the top-down one
+                float topSecond;
+            };
+
+            TriplanarSelection selectTriplanarProjections(float3 position) {
+                // The choice reads two mip levels coarser than the shading does, as in the game: map
+                // normals baked at several pixels per unit would otherwise flip the projections every
+                // unit or so, and each flip leaves a line where the GPU picks a far too small mip level.
+                float2 terrainNormal = tex2Dbias(Stratum7NormalSampler, float4(position.xy, 0, 2)).ag * 2 - 1;
+                float2 side = abs(terrainNormal);
+                float up = sqrt(saturate(1 - dot(terrainNormal, terrainNormal)));
+
+                float sideMax = max(side.x, side.y);
+                float sideMin = min(side.x, side.y);
+                float minorTop = step(up, sideMin);
+                float minorYZ = step(side.x, side.y);
+
+                TriplanarSelection selection;
+                selection.sideUV.xy = lerp(position.yz, position.xz, minorYZ);
+                selection.sideUV.zw = lerp(position.xz, position.yz, minorYZ);
+                // 0.5773 is just below 1/sqrt(3), the smallest value the largest component of a unit
+                // vector can have, so the weights never both become zero.
+                selection.weights = max(float2(sideMax, lerp(up, sideMin, minorTop)) - 0.5773, 0);
+                selection.weights = selection.weights / (selection.weights.x + selection.weights.y);
+                selection.topSecond = 1 - minorTop;
+                return selection;
+            }
+
+            // The uv of the second projection: the weaker side projection where the terrain is steep, else the top-down one
+            float2 secondTriplanarUV(TriplanarSelection selection, float2 topUV) {
+                return lerp(selection.sideUV.zw, topUV, selection.topSecond);
+            }
+
+            // Terrain400 blends all layers at once by height, as Unity's terrain shaders do
+            // (HeightBasedSplatModify): every layer's height is multiplied by its weight, the
+            // highest one wins and the others fade in within a transition range of it. The
+            // 2XX shaders instead lay the strata over each other in order and compare each
+            // layer's height only with its own opacity.
+            // The stratum masks are weights: the lower layer gets what the strata leave
+            // (1 - their sum), and a sum above 1 is scaled back to 1.
+            // SpecularColor.r is the height transition: 0 cuts hard, larger values blend softer.
+            // No stratum is sampled rotated. Each stratum carries its height in the alpha of both
+            // its albedo and its normal map. The atlas in the upper slot supplies the roughness, and in the
+            // channel that used to hold the height how far the macrotexture leaves the layer uncovered: 0
+            // covers it as usual, 1 keeps the macrotexture off it entirely. The share is taken after the
+            // height blend, so on a stratum of pebbles with 1 the macrotexture recedes exactly where a
+            // pebble wins and stays on the ground between them.
+            // The lower layer has a fixed height of 0.5: its albedo alpha stays the macrotexture's opacity.
+            // In the T variants Stratum2 and Stratum3 use triplanar mapping (selectTriplanarProjections).
+
+            float4 terrain400AlbedoStratum(int layer, float2 position, float2 scale, TriplanarSelection selection, float2 secondUV, uniform bool triplanar) {
+                if (triplanar) {
+                    return StratumAlbedoSampler(layer, selection.sideUV.xy * scale) * selection.weights.x + StratumAlbedoSampler(layer, secondUV * scale) * selection.weights.y;
+                }
+                return StratumAlbedoSampler(layer, position * scale);
+            }
+
+            float4 terrain400NormalStratum(int layer, float2 position, float2 scale, TriplanarSelection selection, float2 secondUV, uniform bool triplanar) {
+                if (triplanar) {
+                    return StratumNormalSampler(layer, selection.sideUV.xy * scale) * selection.weights.x + StratumNormalSampler(layer, secondUV * scale) * selection.weights.y;
+                }
+                return StratumNormalSampler(layer, position * scale);
+            }
+
+            // Roughness (x) and macrotexture uncovering (y) of a layer from the atlas. The game reads it
+            // from the top mip because ps_2_a has no room for gradients; the editor can afford atlas2D.
+            float2 terrain400Atlas(float2 uv, uniform float2 offset, uniform bool firstBatch) {
+                float4 atlas = atlas2D(uv, offset);
+                return firstBatch ? atlas.xy : atlas.zw;
+            }
+
+            // Turns the masks into the weights of the lower layer and the seven strata
+            void terrain400Weights(float4 mask0, float4 mask1, out float4 weightsA, out float4 weightsB) {
+                float strata = dot(mask0, 1) + dot(mask1.xyz, 1);
+                float scale = 1 / max(strata, 1);
+                weightsA = float4(saturate(1 - strata), mask0.xyz * scale);
+                weightsB = float4(mask0.w, mask1.xyz) * scale;
+
+                // The game does not have this. Hidden strata hand their share to the lower layer.
+                float4 hiddenA = float4(0, _HideStratum0, _HideStratum1, _HideStratum2);
+                float4 hiddenB = float4(_HideStratum3, _HideStratum4, _HideStratum5, _HideStratum6);
+                weightsA.x += dot(weightsA, hiddenA) + dot(weightsB, hiddenB);
+                weightsA *= 1 - hiddenA;
+                weightsB *= 1 - hiddenB;
+            }
+
+            // Height based modification of the weights, after Unity's HeightBasedSplatModify
+            void terrain400HeightBlend(float4 heightsA, float4 heightsB, inout float4 weightsA, inout float4 weightsB) {
+                float4 weightedA = heightsA * weightsA;
+                float4 weightedB = heightsB * weightsB;
+                float4 highest4 = max(weightedA, weightedB);
+                float highest = max(max(highest4.x, highest4.y), max(highest4.z, highest4.w));
+                // Like Unity the transition never reaches 0, and every layer with weight keeps a share of 1 % of
+                // it: that keeps the sum above zero while the highest layer still wins by about 100 to 1.
+                float transition = max(SpecularColor.r, 0.001);
+                weightsA = (max(weightedA + transition - highest, 0) + 0.01 * transition) * weightsA;
+                weightsB = (max(weightedB + transition - highest, 0) + 0.01 * transition) * weightsB;
+                float sum = dot(weightsA, 1) + dot(weightsB, 1);
+                weightsA = weightsA / sum;
+                weightsB = weightsB / sum;
+            }
+
+            float3 Terrain400NormalsPS ( Input inV, uniform bool triplanar )
+            {
+                // height is in the z coordinate
+                float3 position = TerrainScale.xxx * inV.mTexWT;
+
+                float4 mask0 = tex2D(UtilitySamplerA, position.xy);
+                float4 mask1 = tex2D(UtilitySamplerB, position.xy);
+
+                TriplanarSelection selection = selectTriplanarProjections(position);
+                float2 secondUV = secondTriplanarUV(selection, position.xy);
+
+                // normal in rgb, height in alpha
+                float4 lowerNormal    = tex2D(LowerNormalSampler, position.xy * LowerNormalTile.xx);
+                float4 stratum0Normal = StratumNormalSampler(0, position.xy * Stratum0AlbedoTile.xx);
+                float4 stratum1Normal = StratumNormalSampler(1, position.xy * Stratum1AlbedoTile.xx);
+                float4 stratum2Normal = terrain400NormalStratum(2, position.xy, Stratum2AlbedoTile.xx, selection, secondUV, triplanar);
+                float4 stratum3Normal = terrain400NormalStratum(3, position.xy, Stratum3AlbedoTile.xx, selection, secondUV, triplanar);
+                float4 stratum4Normal = StratumNormalSampler(4, position.xy * Stratum4AlbedoTile.xx);
+                float4 stratum5Normal = StratumNormalSampler(5, position.xy * Stratum5AlbedoTile.xx);
+                float4 stratum6Normal = StratumNormalSampler(6, position.xy * Stratum6AlbedoTile.xx);
+
+                float4 weightsA;
+                float4 weightsB;
+                terrain400Weights(mask0, mask1, weightsA, weightsB);
+                terrain400HeightBlend(float4(0.5, stratum0Normal.a, stratum1Normal.a, stratum2Normal.a),
+                                      float4(stratum3Normal.a, stratum4Normal.a, stratum5Normal.a, stratum6Normal.a), weightsA, weightsB);
+
+                // the weights sum to 1, so the stored values can be blended first and unpacked once
+                float3 packed = lowerNormal.rgb    * weightsA.x + stratum0Normal.rgb * weightsA.y
+                              + stratum1Normal.rgb * weightsA.z + stratum2Normal.rgb * weightsA.w
+                              + stratum3Normal.rgb * weightsB.x + stratum4Normal.rgb * weightsB.y
+                              + stratum5Normal.rgb * weightsB.z + stratum6Normal.rgb * weightsB.w;
+
+                return normalize(packed * 2 - 1);
+            }
+
+            float4 Terrain400AlbedoPS ( Input inV, uniform bool triplanar, uniform float macrotextureblend )
+            {
+                float3 position = TerrainScale.xxx * inV.mTexWT;
+
+                float4 mask0 = tex2D(UtilitySamplerA, position.xy);
+                float4 mask1 = tex2D(UtilitySamplerB, position.xy);
+
+                TriplanarSelection selection = selectTriplanarProjections(position);
+                float2 secondUV = secondTriplanarUV(selection, position.xy);
+
+                // rgb albedo, height in alpha
+                float4 lowerAlbedo    = tex2D(LowerAlbedoSampler, position.xy * LowerAlbedoTile.xx);
+                float4 stratum0Albedo = StratumAlbedoSampler(0, position.xy * inV.nearScales.xx);
+                float4 stratum1Albedo = StratumAlbedoSampler(1, position.xy * inV.nearScales.yy);
+                float4 stratum2Albedo = terrain400AlbedoStratum(2, position.xy, inV.nearScales.zz, selection, secondUV, triplanar);
+                float4 stratum3Albedo = terrain400AlbedoStratum(3, position.xy, inV.nearScales.ww, selection, secondUV, triplanar);
+                float4 stratum4Albedo = StratumAlbedoSampler(4, position.xy * Stratum4AlbedoTile.xx);
+                float4 stratum5Albedo = StratumAlbedoSampler(5, position.xy * Stratum5AlbedoTile.xx);
+                float4 stratum6Albedo = StratumAlbedoSampler(6, position.xy * Stratum6AlbedoTile.xx);
+
+                float4 weightsA;
+                float4 weightsB;
+                terrain400Weights(mask0, mask1, weightsA, weightsB);
+                terrain400HeightBlend(float4(0.5, stratum0Albedo.a, stratum1Albedo.a, stratum2Albedo.a),
+                                      float4(stratum3Albedo.a, stratum4Albedo.a, stratum5Albedo.a, stratum6Albedo.a), weightsA, weightsB);
+
+                float4 albedo;
+                albedo.rgb = lowerAlbedo.rgb * weightsA.x + stratum0Albedo.rgb * weightsA.y + stratum1Albedo.rgb * weightsA.z + stratum2Albedo.rgb * weightsA.w
+                           + stratum3Albedo.rgb * weightsB.x + stratum4Albedo.rgb * weightsB.y + stratum5Albedo.rgb * weightsB.z + stratum6Albedo.rgb * weightsB.w;
+                // the roughness of the triplanar strata is read from above, like their atlas layout
+                float2 atlas = weightsA.x * terrain400Atlas(position.xy * LowerAlbedoTile.xx,    float2(0.0, 0.0), true)
+                             + weightsA.y * terrain400Atlas(position.xy * inV.nearScales.xx,     float2(0.5, 0.0), true)
+                             + weightsA.z * terrain400Atlas(position.xy * inV.nearScales.yy,     float2(0.0, 0.5), true)
+                             + weightsA.w * terrain400Atlas(position.xy * inV.nearScales.zz,     float2(0.5, 0.5), true)
+                             + weightsB.x * terrain400Atlas(position.xy * inV.nearScales.ww,     float2(0.0, 0.0), false)
+                             + weightsB.y * terrain400Atlas(position.xy * Stratum4AlbedoTile.xx, float2(0.5, 0.0), false)
+                             + weightsB.z * terrain400Atlas(position.xy * Stratum5AlbedoTile.xx, float2(0.0, 0.5), false)
+                             + weightsB.w * terrain400Atlas(position.xy * Stratum6AlbedoTile.xx, float2(0.5, 0.5), false);
+                albedo.a = atlas.x;
+                albedo.rgb = blendMacrotexture(position.xy, macrotextureblend, albedo.rgb, atlas.y);
 
                 // We need to add 0.01 as the reflection disappears at 0
                 float roughness = saturate(albedo.a * mask1.w * 2 + 0.01);
@@ -1642,6 +1855,114 @@
                     o.Roughness = albedo.a;
 
                     float3 normal = TangentToWorldSpace(inV, Terrain200BNormalsPS(inV, true).xyz);
+                    o.wNormal = normalize(normal);
+
+                    if (Stratum7AlbedoTile < 1 && _HideStratum7 == 0) {
+                        float4 terrainInfo = tex2D(Stratum7AlbedoSampler, position.xy);
+                        o.WaterDepth = terrainInfo.r;
+                        o.MapShadow = terrainInfo.a;
+                        o.AmbientOcclusion = terrainInfo.g;
+                    } else {
+                        o.WaterDepth = tex2D(UtilitySamplerC, position.xy).g;
+                        o.MapShadow = 1;
+                        o.AmbientOcclusion = 1;
+                    }
+                #elif Terrain400
+                    float4 albedo = Terrain400AlbedoPS(inV, false, 0);
+                    o.Albedo = albedo.rgb;
+                    o.Roughness = albedo.a;
+
+                    float3 normal = TangentToWorldSpace(inV, Terrain400NormalsPS(inV, false).xyz);
+                    o.wNormal = normalize(normal);
+
+                    if (Stratum7AlbedoTile < 1 && _HideStratum7 == 0) {
+                        float4 terrainInfo = tex2D(Stratum7AlbedoSampler, position.xy);
+                        o.WaterDepth = terrainInfo.r;
+                        o.MapShadow = terrainInfo.a;
+                        o.AmbientOcclusion = terrainInfo.g;
+                    } else {
+                        o.WaterDepth = tex2D(UtilitySamplerC, position.xy).g;
+                        o.MapShadow = 1;
+                        o.AmbientOcclusion = 1;
+                    }
+                #elif Terrain401
+                    float4 albedo = Terrain400AlbedoPS(inV, false, 1);
+                    o.Albedo = albedo.rgb;
+                    o.Roughness = albedo.a;
+
+                    float3 normal = TangentToWorldSpace(inV, Terrain400NormalsPS(inV, false).xyz);
+                    o.wNormal = normalize(normal);
+
+                    if (Stratum7AlbedoTile < 1 && _HideStratum7 == 0) {
+                        float4 terrainInfo = tex2D(Stratum7AlbedoSampler, position.xy);
+                        o.WaterDepth = terrainInfo.r;
+                        o.MapShadow = terrainInfo.a;
+                        o.AmbientOcclusion = terrainInfo.g;
+                    } else {
+                        o.WaterDepth = tex2D(UtilitySamplerC, position.xy).g;
+                        o.MapShadow = 1;
+                        o.AmbientOcclusion = 1;
+                    }
+                #elif Terrain402
+                    float4 albedo = Terrain400AlbedoPS(inV, false, 2);
+                    o.Albedo = albedo.rgb;
+                    o.Roughness = albedo.a;
+
+                    float3 normal = TangentToWorldSpace(inV, Terrain400NormalsPS(inV, false).xyz);
+                    o.wNormal = normalize(normal);
+
+                    if (Stratum7AlbedoTile < 1 && _HideStratum7 == 0) {
+                        float4 terrainInfo = tex2D(Stratum7AlbedoSampler, position.xy);
+                        o.WaterDepth = terrainInfo.r;
+                        o.MapShadow = terrainInfo.a;
+                        o.AmbientOcclusion = terrainInfo.g;
+                    } else {
+                        o.WaterDepth = tex2D(UtilitySamplerC, position.xy).g;
+                        o.MapShadow = 1;
+                        o.AmbientOcclusion = 1;
+                    }
+                #elif Terrain400T
+                    float4 albedo = Terrain400AlbedoPS(inV, true, 0);
+                    o.Albedo = albedo.rgb;
+                    o.Roughness = albedo.a;
+
+                    float3 normal = TangentToWorldSpace(inV, Terrain400NormalsPS(inV, true).xyz);
+                    o.wNormal = normalize(normal);
+
+                    if (Stratum7AlbedoTile < 1 && _HideStratum7 == 0) {
+                        float4 terrainInfo = tex2D(Stratum7AlbedoSampler, position.xy);
+                        o.WaterDepth = terrainInfo.r;
+                        o.MapShadow = terrainInfo.a;
+                        o.AmbientOcclusion = terrainInfo.g;
+                    } else {
+                        o.WaterDepth = tex2D(UtilitySamplerC, position.xy).g;
+                        o.MapShadow = 1;
+                        o.AmbientOcclusion = 1;
+                    }
+                #elif Terrain401T
+                    float4 albedo = Terrain400AlbedoPS(inV, true, 1);
+                    o.Albedo = albedo.rgb;
+                    o.Roughness = albedo.a;
+
+                    float3 normal = TangentToWorldSpace(inV, Terrain400NormalsPS(inV, true).xyz);
+                    o.wNormal = normalize(normal);
+
+                    if (Stratum7AlbedoTile < 1 && _HideStratum7 == 0) {
+                        float4 terrainInfo = tex2D(Stratum7AlbedoSampler, position.xy);
+                        o.WaterDepth = terrainInfo.r;
+                        o.MapShadow = terrainInfo.a;
+                        o.AmbientOcclusion = terrainInfo.g;
+                    } else {
+                        o.WaterDepth = tex2D(UtilitySamplerC, position.xy).g;
+                        o.MapShadow = 1;
+                        o.AmbientOcclusion = 1;
+                    }
+                #elif Terrain402T
+                    float4 albedo = Terrain400AlbedoPS(inV, true, 2);
+                    o.Albedo = albedo.rgb;
+                    o.Roughness = albedo.a;
+
+                    float3 normal = TangentToWorldSpace(inV, Terrain400NormalsPS(inV, true).xyz);
                     o.wNormal = normalize(normal);
 
                     if (Stratum7AlbedoTile < 1 && _HideStratum7 == 0) {

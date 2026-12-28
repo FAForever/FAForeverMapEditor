@@ -506,10 +506,20 @@ public partial class ScmapEditor : MonoBehaviour
 		}
 	}
 
+	// The arrays currently on the terrain material. They are rebuilt on every stratum, scale and mask
+	// change, and a texture is not garbage collected, so the old ones have to be destroyed by hand.
+	Texture2DArray StratumAlbedoArray;
+	Texture2DArray StratumNormalArray;
+
 	// We need an array texture to reduce the amount of samplers in the shader,
 	// but we exclude stratum 7 as it might hold very large textures.
 	void GenerateArrays()
 	{
+		if (StratumAlbedoArray != null)
+			Destroy(StratumAlbedoArray);
+		if (StratumNormalArray != null)
+			Destroy(StratumNormalArray);
+
 		int ArraySize = 4;
 		int ArrayMipMapCount = 3;
 		for (int i = 0; i < 7; i++)
@@ -534,18 +544,23 @@ public partial class ScmapEditor : MonoBehaviour
 			if (stratumAlbedo.width <= 4 && stratumAlbedo.height <= 4)
 				continue;
 
-			stratumAlbedo = ScaleStratumTextureIfNeeded(stratumAlbedo, ArraySize, ArrayMipMapCount);
+			Texture2D scaledAlbedo = ScaleStratumTextureIfNeeded(stratumAlbedo, ArraySize, ArrayMipMapCount);
 
 			for (int m = 0; m < ArrayMipMapCount; m++)
 			{
-				AlbedoArray.SetPixels(stratumAlbedo.GetPixels(m), i, m);
+				AlbedoArray.SetPixels(scaledAlbedo.GetPixels(m), i, m);
 			}
+
+			if (scaledAlbedo != stratumAlbedo)
+				Destroy(scaledAlbedo);
 		}
 
 		AlbedoArray.filterMode = FilterMode.Bilinear;
 		AlbedoArray.anisoLevel = 4;
-		AlbedoArray.Apply(false);
+		// Only the GPU reads the array, so its copy in main memory can go
+		AlbedoArray.Apply(false, true);
 		TerrainMaterial.SetTexture("_StratumAlbedoArray", AlbedoArray);
+		StratumAlbedoArray = AlbedoArray;
 
 		ArraySize = 4;
 		ArrayMipMapCount = 3;
@@ -570,18 +585,23 @@ public partial class ScmapEditor : MonoBehaviour
 			if (stratumNormal == null)
 				continue;
 
-			stratumNormal = ScaleStratumTextureIfNeeded(stratumNormal, ArraySize, ArrayMipMapCount);
+			Texture2D scaledNormal = ScaleStratumTextureIfNeeded(stratumNormal, ArraySize, ArrayMipMapCount);
 
-			for (int m = 0; m < stratumNormal.mipmapCount; m++)
+			for (int m = 0; m < scaledNormal.mipmapCount; m++)
 			{
-				NormalArray.SetPixels(stratumNormal.GetPixels(m), i, m);
+				NormalArray.SetPixels(scaledNormal.GetPixels(m), i, m);
 			}
+
+			if (scaledNormal != stratumNormal)
+				Destroy(scaledNormal);
 		}
 
 		NormalArray.filterMode = FilterMode.Bilinear;
 		NormalArray.anisoLevel = 2;
-		NormalArray.Apply(false);
+		// Only the GPU reads the array, so its copy in main memory can go
+		NormalArray.Apply(false, true);
 		TerrainMaterial.SetTexture("_StratumNormalArray", NormalArray);
+		StratumNormalArray = NormalArray;
 	}
 
 	private static int FindArraySize(Texture2D stratumTexture, int ArraySize)
@@ -1172,6 +1192,24 @@ public partial class ScmapEditor : MonoBehaviour
 				break;
 			case "Terrain252B":
 				shaderId = 262;
+				break;
+			case "Terrain400":
+				shaderId = 400;
+				break;
+			case "Terrain401":
+				shaderId = 401;
+				break;
+			case "Terrain402":
+				shaderId = 402;
+				break;
+			case "Terrain400T":
+				shaderId = 410;
+				break;
+			case "Terrain401T":
+				shaderId = 411;
+				break;
+			case "Terrain402T":
+				shaderId = 412;
 				break;
 			default:
 				shaderId = -1;
